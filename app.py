@@ -7,7 +7,9 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 import sqlite3
 import os
+import re
 import hashlib
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 import pandas as pd
 import joblib
 import json
@@ -15,12 +17,18 @@ from datetime import datetime, date
 from functools import wraps
 from google import genai
 try:
+    import psycopg2
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg2.IntegrityError)
+except ImportError:
+    psycopg2 = None
+    DB_INTEGRITY_ERRORS = (sqlite3.IntegrityError,)
+try:
     from deep_translator import GoogleTranslator
 except ImportError:
     GoogleTranslator = None
 
 app = Flask(__name__)
-app.secret_key = 'ayurcare_secret_key_2024'
+app.secret_key = os.environ.get('SECRET_KEY', 'ayurcare_secret_key_2024')
 
 @app.context_processor
 def inject_now():
@@ -467,7 +475,137 @@ def check_safety_rules(patient_conditions, patient_allergies, medicine_info, all
     return warnings
 
 # ── DB Setup ──────────────────────────────────────────────────────────────────
-def get_db():
+_DB_READY = False
+
+def _get_database_url():
+    """Return cleaned PostgreSQL URL from environment if configured, else None."""
+    url = os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL') or os.environ.get('DIRECT_URL')
+    if not url:
+        _load_env_file()
+        url = os.environ.get('DATABASE_URL') or os.environ.get('POSTGRES_URL') or os.environ.get('DIRECT_URL')
+    if not url:
+        return None
+    url = url.strip().strip('"').strip("'")
+    if url.startswith('postgres://'):
+        url = 'postgresql://' + url[len('postgres://'):]
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() != 'pgbouncer']
+    if not any(k.lower() == 'sslmode' for k, _ in query) and parts.hostname not in (None, 'localhost', '127.0.0.1'):
+        query.append(('sslmode', 'require'))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+
+def _translate_sql_for_pg(sql):
+    """Translate SQLite placeholders (?) and INSERT OR IGNORE to PostgreSQL syntax."""
+    out = []
+    in_quote = False
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < len(sql) and sql[i + 1] == "'":
+                out.append("'")
+                i += 1
+            else:
+                in_quote = not in_quote
+        elif not in_quote and ch == '?':
+            out.append('%s')
+        elif not in_quote and ch == '%':
+            out.append('%%')
+        else:
+            out.append(ch)
+        i += 1
+    translated = ''.join(out)
+    if re.match(r'^\s*INSERT\s+OR\s+IGNORE\s+INTO\b', translated, re.IGNORECASE):
+        translated = re.sub(r'^\s*INSERT\s+OR\s+IGNORE\s+INTO\b', 'INSERT INTO', translated, count=1, flags=re.IGNORECASE)
+        translated = translated.rstrip().rstrip(';') + ' ON CONFLICT DO NOTHING'
+    return translated
+
+class _PgRow(dict):
+    """Row mapping supporting dict keys, integer indexing, and SQLite-style date strings."""
+    def __init__(self, cols, vals):
+        converted = [
+            v.strftime('%Y-%m-%d %H:%M:%S') if isinstance(v, datetime)
+            else v.strftime('%Y-%m-%d') if isinstance(v, date)
+            else v
+            for v in vals
+        ]
+        super().__init__(zip(cols, converted))
+        self._values = tuple(converted)
+
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+class _PgCursor:
+    def __init__(self, cur):
+        self._cur = cur
+
+    def _wrap(self, row):
+        if row is None:
+            return None
+        cols = [d[0] for d in self._cur.description]
+        return _PgRow(cols, row)
+
+    def execute(self, sql, params=None):
+        pg_sql = _translate_sql_for_pg(sql)
+        if params is None:
+            self._cur.execute(pg_sql)
+        else:
+            self._cur.execute(pg_sql, params)
+        return self
+
+    def fetchone(self):
+        return self._wrap(self._cur.fetchone())
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        if not rows:
+            return []
+        cols = [d[0] for d in self._cur.description]
+        return [_PgRow(cols, r) for r in rows]
+
+    def __getattr__(self, name):
+        return getattr(self._cur, name)
+
+class _PgConnection:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self):
+        return _PgCursor(self._conn.cursor())
+
+    def execute(self, sql, params=None):
+        return self.cursor().execute(sql, params)
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+def _to_int(val, default=None):
+    try:
+        return int(val) if val not in (None, '') else default
+    except (TypeError, ValueError):
+        return default
+
+def _to_float(val, default=0.0):
+    try:
+        return float(val) if val not in (None, '') else default
+    except (TypeError, ValueError):
+        return default
+
+def _connect_raw():
+    pg_url = _get_database_url()
+    if pg_url:
+        if psycopg2 is None:
+            raise RuntimeError("psycopg2-binary is required when DATABASE_URL is set.")
+        return _PgConnection(psycopg2.connect(pg_url)), True
     if os.environ.get('VERCEL') and not os.path.exists(DB_PATH):
         orig_db = os.path.join(BASE_DIR, 'ayurcare.db')
         if os.path.exists(orig_db):
@@ -475,22 +613,52 @@ def get_db():
             shutil.copyfile(orig_db, DB_PATH)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    return conn, False
+
+def _ensure_db_ready():
+    global _DB_READY
+    if _DB_READY:
+        return
+    conn, is_pg = _connect_raw()
+    try:
+        if is_pg:
+            exists = conn.execute("SELECT to_regclass('public.patients')").fetchone()[0]
+            conn.close()
+            if not exists:
+                init_db()
+        else:
+            exists = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='patients'").fetchone()
+            conn.close()
+            if not exists:
+                init_db()
+        _DB_READY = True
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
+
+def get_db():
+    _ensure_db_ready()
+    conn, _ = _connect_raw()
     return conn
 
 def init_db():
-    conn = get_db()
-    c = conn.cursor()
-    c.executescript('''
-        CREATE TABLE IF NOT EXISTS admins (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+    global _DB_READY
+    conn, is_pg = _connect_raw()
+    pk = 'SERIAL PRIMARY KEY' if is_pg else 'INTEGER PRIMARY KEY AUTOINCREMENT'
+    ddl_statements = [
+        f'''CREATE TABLE IF NOT EXISTS admins (
+            id {pk},
             name TEXT NOT NULL,
             email TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
             phone TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS doctors (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS doctors (
+            id {pk},
             name TEXT NOT NULL,
             email TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
@@ -499,9 +667,9 @@ def init_db():
             qualification TEXT,
             experience INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS patients (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS patients (
+            id {pk},
             name TEXT NOT NULL,
             email TEXT UNIQUE NOT NULL,
             password TEXT NOT NULL,
@@ -510,39 +678,40 @@ def init_db():
             gender TEXT,
             blood_group TEXT,
             address TEXT,
-            doctor_id INTEGER,
+            doctor_id INTEGER REFERENCES doctors(id),
             preexisting_conditions TEXT,
             allergies TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (doctor_id) REFERENCES doctors(id)
-        );
-        CREATE TABLE IF NOT EXISTS appointments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            patient_id INTEGER,
-            doctor_id INTEGER,
+            triage_raw_text TEXT,
+            triage_symptoms TEXT,
+            latitude REAL,
+            longitude REAL,
+            location_updated_at TIMESTAMP,
+            share_location INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS appointments (
+            id {pk},
+            patient_id INTEGER REFERENCES patients(id),
+            doctor_id INTEGER REFERENCES doctors(id),
             appointment_date DATE,
             appointment_time TEXT,
             reason TEXT,
             status TEXT DEFAULT 'Scheduled',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (patient_id) REFERENCES patients(id),
-            FOREIGN KEY (doctor_id) REFERENCES doctors(id)
-        );
-        CREATE TABLE IF NOT EXISTS consultation_requests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            patient_id INTEGER NOT NULL,
-            doctor_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS consultation_requests (
+            id {pk},
+            patient_id INTEGER NOT NULL REFERENCES patients(id),
+            doctor_id INTEGER NOT NULL REFERENCES doctors(id),
             disease TEXT,
             mode TEXT NOT NULL,
             status TEXT DEFAULT 'Pending',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (patient_id) REFERENCES patients(id),
-            FOREIGN KEY (doctor_id) REFERENCES doctors(id)
-        );
-        CREATE TABLE IF NOT EXISTS prescriptions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            patient_id INTEGER,
-            doctor_id INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS prescriptions (
+            id {pk},
+            patient_id INTEGER REFERENCES patients(id),
+            doctor_id INTEGER REFERENCES doctors(id),
             symptoms TEXT,
             predicted_disease TEXT,
             medicines TEXT,
@@ -551,25 +720,55 @@ def init_db():
             suggestions TEXT,
             diet_advice TEXT,
             saved_by TEXT DEFAULT 'doctor',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (patient_id) REFERENCES patients(id),
-            FOREIGN KEY (doctor_id) REFERENCES doctors(id)
-        );
-        CREATE TABLE IF NOT EXISTS payments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            patient_id INTEGER,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS payments (
+            id {pk},
+            patient_id INTEGER REFERENCES patients(id),
             amount REAL,
             payment_method TEXT,
             transaction_id TEXT,
             status TEXT DEFAULT 'Completed',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (patient_id) REFERENCES patients(id)
-        );
-    ''')
-    try:
-        c.execute("ALTER TABLE prescriptions ADD COLUMN saved_by TEXT DEFAULT 'doctor'")
-    except Exception:
-        pass
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )''',
+        f'''CREATE TABLE IF NOT EXISTS user_settings (
+            id {pk},
+            user_id INTEGER NOT NULL,
+            role TEXT NOT NULL,
+            setting_key TEXT NOT NULL,
+            setting_value TEXT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, role, setting_key)
+        )'''
+    ]
+    c = conn.cursor()
+    for stmt in ddl_statements:
+        c.execute(stmt)
+    if is_pg:
+        for alter in [
+            "ALTER TABLE prescriptions ADD COLUMN IF NOT EXISTS saved_by TEXT DEFAULT 'doctor'",
+            "ALTER TABLE patients ADD COLUMN IF NOT EXISTS triage_raw_text TEXT",
+            "ALTER TABLE patients ADD COLUMN IF NOT EXISTS triage_symptoms TEXT",
+            "ALTER TABLE patients ADD COLUMN IF NOT EXISTS latitude REAL",
+            "ALTER TABLE patients ADD COLUMN IF NOT EXISTS longitude REAL",
+            "ALTER TABLE patients ADD COLUMN IF NOT EXISTS location_updated_at TIMESTAMP",
+            "ALTER TABLE patients ADD COLUMN IF NOT EXISTS share_location INTEGER DEFAULT 0",
+        ]:
+            c.execute(alter)
+    else:
+        for alter in [
+            "ALTER TABLE prescriptions ADD COLUMN saved_by TEXT DEFAULT 'doctor'",
+            "ALTER TABLE patients ADD COLUMN triage_raw_text TEXT",
+            "ALTER TABLE patients ADD COLUMN triage_symptoms TEXT",
+            "ALTER TABLE patients ADD COLUMN latitude REAL",
+            "ALTER TABLE patients ADD COLUMN longitude REAL",
+            "ALTER TABLE patients ADD COLUMN location_updated_at TIMESTAMP",
+            "ALTER TABLE patients ADD COLUMN share_location INTEGER DEFAULT 0",
+        ]:
+            try:
+                c.execute(alter)
+            except Exception:
+                pass
     # Seed admin
     admin_pw = hashlib.sha256('admin123'.encode()).hexdigest()
     c.execute("INSERT OR IGNORE INTO admins (name, email, password, phone) VALUES (?,?,?,?)",
@@ -580,6 +779,7 @@ def init_db():
               ('Dr. Priya Sharma', 'doctor@ayurcare.com', doc_pw, '9876543211', 'Kayachikitsa', 'BAMS, MD (Ayurveda)', 8))
     conn.commit()
     conn.close()
+    _DB_READY = True
 
 def hash_password(pw):
     return hashlib.sha256(pw.encode()).hexdigest()
@@ -719,10 +919,10 @@ def index():
 @app.route('/admin/login', methods=['GET', 'POST'])
 def admin_login():
     if request.method == 'POST':
-        email = request.form['email'].strip()
+        email = request.form['email'].strip().lower()
         password = hash_password(request.form['password'])
         conn = get_db()
-        admin = conn.execute("SELECT * FROM admins WHERE email=? AND password=?", (email, password)).fetchone()
+        admin = conn.execute("SELECT * FROM admins WHERE LOWER(email)=? AND password=?", (email, password)).fetchone()
         conn.close()
         if admin:
             session['role'] = 'admin'
@@ -768,15 +968,16 @@ def admin_add_doctor():
         try:
             conn.execute(
                 "INSERT INTO doctors (name, email, password, phone, specialization, qualification, experience) VALUES (?,?,?,?,?,?,?)",
-                (request.form['name'], request.form['email'], hash_password(request.form['password']),
+                (request.form['name'], request.form['email'].strip().lower(), hash_password(request.form['password']),
                  request.form['phone'], request.form['specialization'], request.form['qualification'],
-                 request.form.get('experience', 0))
+                 _to_int(request.form.get('experience'), 0))
             )
             conn.commit()
             flash('Doctor added successfully!', 'success')
             return redirect(url_for('admin_doctors'))
-        except Exception as e:
-            flash(f'Error: Email already exists.', 'error')
+        except Exception:
+            conn.rollback()
+            flash('Error: Email already exists.', 'error')
         finally:
             conn.close()
     return render_template('admin/add_doctor.html')
@@ -789,9 +990,9 @@ def admin_edit_doctor(id):
     if request.method == 'POST':
         conn.execute(
             "UPDATE doctors SET name=?, email=?, phone=?, specialization=?, qualification=?, experience=? WHERE id=?",
-            (request.form['name'], request.form['email'], request.form['phone'],
+            (request.form['name'], request.form['email'].strip().lower(), request.form['phone'],
              request.form['specialization'], request.form['qualification'],
-             request.form.get('experience', 0), id)
+             _to_int(request.form.get('experience'), 0), id)
         )
         conn.commit()
         flash('Doctor updated successfully!', 'success')
@@ -836,10 +1037,10 @@ def admin_add_patient():
         try:
             conn.execute(
                 "INSERT INTO patients (name, email, password, phone, age, gender, blood_group, address, doctor_id, preexisting_conditions, allergies) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (request.form['name'], request.form['email'], hash_password(request.form['password']),
-                 request.form['phone'], request.form['age'], request.form['gender'],
+                (request.form['name'], request.form['email'].strip().lower(), hash_password(request.form['password']),
+                 request.form['phone'], _to_int(request.form.get('age'), None), request.form['gender'],
                  request.form['blood_group'], request.form['address'],
-                 request.form.get('doctor_id') or None,
+                 _to_int(request.form.get('doctor_id'), None),
                  request.form.get('preexisting_conditions', ''),
                  request.form.get('allergies', ''))
             )
@@ -847,7 +1048,8 @@ def admin_add_patient():
             flash('Patient added successfully!', 'success')
             conn.close()
             return redirect(url_for('admin_patients'))
-        except Exception as e:
+        except Exception:
+            conn.rollback()
             flash('Error: Email already exists.', 'error')
     doctors = conn.execute("SELECT id, name FROM doctors").fetchall()
     conn.close()
@@ -859,11 +1061,11 @@ def admin_edit_patient(id):
     conn = get_db()
     if request.method == 'POST':
         old_doctor_id = conn.execute("SELECT doctor_id FROM patients WHERE id=?", (id,)).fetchone()['doctor_id']
-        new_doctor_id = request.form.get('doctor_id') or None
+        new_doctor_id = _to_int(request.form.get('doctor_id'), None)
         conn.execute(
             "UPDATE patients SET name=?, email=?, phone=?, age=?, gender=?, blood_group=?, address=?, doctor_id=?, preexisting_conditions=?, allergies=? WHERE id=?",
-            (request.form['name'], request.form['email'], request.form['phone'],
-             request.form['age'], request.form['gender'], request.form['blood_group'],
+            (request.form['name'], request.form['email'].strip().lower(), request.form['phone'],
+             _to_int(request.form.get('age'), None), request.form['gender'], request.form['blood_group'],
              request.form['address'], new_doctor_id, 
              request.form.get('preexisting_conditions', ''),
              request.form.get('allergies', ''), id)
@@ -950,7 +1152,7 @@ def admin_add_payment():
         txn_id = 'TXN' + ''.join(random.choices(string.digits, k=10))
         conn.execute(
             "INSERT INTO payments (patient_id, amount, payment_method, transaction_id) VALUES (?,?,?,?)",
-            (request.form['patient_id'], request.form['amount'],
+            (_to_int(request.form.get('patient_id'), None), _to_float(request.form.get('amount'), 0.0),
              request.form['payment_method'], txn_id)
         )
         conn.commit()
@@ -987,10 +1189,10 @@ def admin_profile():
 @app.route('/doctor/login', methods=['GET', 'POST'])
 def doctor_login():
     if request.method == 'POST':
-        email = request.form['email'].strip()
+        email = request.form['email'].strip().lower()
         password = hash_password(request.form['password'])
         conn = get_db()
-        doctor = conn.execute("SELECT * FROM doctors WHERE email=? AND password=?", (email, password)).fetchone()
+        doctor = conn.execute("SELECT * FROM doctors WHERE LOWER(email)=? AND password=?", (email, password)).fetchone()
         conn.close()
         if doctor:
             session['role'] = 'doctor'
@@ -1314,7 +1516,7 @@ def doctor_profile():
         conn.execute("UPDATE doctors SET name=?, phone=?, specialization=?, qualification=?, experience=? WHERE id=?",
                      (request.form['name'], request.form['phone'],
                       request.form['specialization'], request.form['qualification'],
-                      request.form.get('experience', 0), session['user_id']))
+                      _to_int(request.form.get('experience'), 0), session['user_id']))
         if request.form.get('new_password'):
             conn.execute("UPDATE doctors SET password=? WHERE id=?",
                          (hash_password(request.form['new_password']), session['user_id']))
@@ -1330,7 +1532,7 @@ def doctor_profile():
 def patient_signup():
     if request.method == 'POST':
         name = request.form['name'].strip()
-        email = request.form['email'].strip()
+        email = request.form['email'].strip().lower()
         password = request.form['password']
         phone = request.form['phone'].strip()
         
@@ -1348,16 +1550,18 @@ def patient_signup():
             conn.commit()
             
             # Auto-login after signup
-            patient = conn.execute("SELECT id, name FROM patients WHERE email=?", (email,)).fetchone()
+            patient = conn.execute("SELECT id, name FROM patients WHERE LOWER(email)=?", (email,)).fetchone()
             session['role'] = 'patient'
             session['user_id'] = patient['id']
             session['user_name'] = patient['name']
             
             flash('Account created successfully! Welcome to AyurCare.', 'success')
             return redirect(url_for('patient_dashboard'))
-        except sqlite3.IntegrityError:
+        except DB_INTEGRITY_ERRORS:
+            conn.rollback()
             flash('Email already registered. Please login.', 'error')
         except Exception as e:
+            conn.rollback()
             flash(f'An error occurred: {str(e)}', 'error')
         finally:
             conn.close()
@@ -1370,15 +1574,15 @@ def patient_signup():
 @app.route('/patient/login', methods=['GET', 'POST'])
 def patient_login():
     if request.method == 'POST':
-        email = request.form['email'].strip()
+        email = request.form['email'].strip().lower()
         raw_password = request.form['password']
         hashed_password = hash_password(raw_password)
         conn = get_db()
-        patient = conn.execute("SELECT * FROM patients WHERE email=? AND password=?", (email, hashed_password)).fetchone()
+        patient = conn.execute("SELECT * FROM patients WHERE LOWER(email)=? AND password=?", (email, hashed_password)).fetchone()
         
         if not patient:
             # Fallback: Check if the password was stored as plain text by mistake and auto-migrate it
-            patient = conn.execute("SELECT * FROM patients WHERE email=? AND password=?", (email, raw_password)).fetchone()
+            patient = conn.execute("SELECT * FROM patients WHERE LOWER(email)=? AND password=?", (email, raw_password)).fetchone()
             if patient:
                 conn.execute("UPDATE patients SET password=? WHERE id=?", (hashed_password, patient['id']))
                 conn.commit()
@@ -1426,7 +1630,7 @@ def patient_profile():
     if request.method == 'POST':
         conn.execute("UPDATE patients SET name=?, phone=?, age=?, address=?, preexisting_conditions=?, allergies=? WHERE id=?",
                      (request.form['name'], request.form['phone'],
-                      request.form['age'], request.form['address'], 
+                      _to_int(request.form.get('age'), None), request.form['address'], 
                       request.form.get('preexisting_conditions', ''),
                       request.form.get('allergies', ''), session['user_id']))
         if request.form.get('new_password'):
