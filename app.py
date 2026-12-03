@@ -9,7 +9,7 @@ import sqlite3
 import os
 import re
 import hashlib
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, quote, unquote
 import pandas as pd
 import joblib
 import json
@@ -488,8 +488,22 @@ def _get_database_url():
     url = url.strip().strip('"').strip("'")
     if url.startswith('postgres://'):
         url = 'postgresql://' + url[len('postgres://'):]
+    # Safely percent-encode special characters (@, #) in the DB password before urlsplit
+    if '://' in url:
+        scheme, rest = url.split('://', 1)
+        if '@' in rest:
+            userinfo, host_and_path = rest.rsplit('@', 1)
+            if ':' in userinfo:
+                user, pwd = userinfo.split(':', 1)
+                pwd = quote(unquote(pwd), safe='')
+                userinfo = f"{user}:{pwd}"
+            url = f"{scheme}://{userinfo}@{host_and_path}"
     parts = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() != 'pgbouncer']
+    allowed_pg_params = {
+        'sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'connect_timeout',
+        'application_name', 'options', 'target_session_attrs', 'channel_binding',
+    }
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() in allowed_pg_params]
     if not any(k.lower() == 'sslmode' for k, _ in query) and parts.hostname not in (None, 'localhost', '127.0.0.1'):
         query.append(('sslmode', 'require'))
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
